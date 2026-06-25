@@ -1,0 +1,28 @@
+cask "walk-reminder" do
+  version "1.0.0"
+  sha256 "REPLACE_WITH_SHA256"
+
+  url "https://github.com/OWNER/walk-reminder/releases/download/v#{version}/Walk-Reminder-#{version}.zip"
+  name "Walk Reminder"
+  desc "Local Webex walk reminder for macOS"
+  homepage "https://github.com/OWNER/walk-reminder"
+
+  depends_on macos: ">= :ventura"
+
+  app "Walk Reminder.app"
+
+  postflight do
+    system_command "#{appdir}/Walk Reminder.app/Contents/MacOS/walk-reminder",
+                   args: ["--install-agent"],
+                   sudo: false
+  end
+
+  uninstall launchctl: "local.walk-reminder",
+            delete: "~/Library/LaunchAgents/local.walk-reminder.plist"
+
+  zap trash: [
+    "~/Library/Application Support/Walk Reminder",
+    "~/Library/Logs/walk-reminder.log",
+    "~/Library/Logs/walk-reminder.err.log",
+  ]
+end
