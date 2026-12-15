@@ -21,9 +21,10 @@ take a short walk after calls or during long meetings.
 - Closing the settings window hides it; reminders keep running until you use
   Stop Service.
 - If periodic reminders are enabled but screen-sharing reminders are disabled,
-  a due reminder pauses while you share and appears as soon as sharing stops.
-- Shows an end-of-call reminder independently of the periodic timer when that
-  trigger is enabled.
+  a due reminder pauses while you share and appears after sharing stops once the
+  configured frequency gap is satisfied.
+- Applies the configured frequency as a minimum gap between all walk banners,
+  including call-start, periodic, deferred, and call-end banners.
 
 ## Install
 
@@ -62,7 +63,7 @@ When the background service is running, Walk Reminder also appears in the macOS
 status bar. From that menu you can reopen settings, test the banner, start the
 service, or stop the service.
 
-Settings are stored here:
+Settings and diagnostic logs stay on your Mac. Settings are stored here:
 
 ```text
 ~/Library/Application Support/Walk Reminder/config.json
@@ -162,10 +163,10 @@ sit near 0%.
 
 ```text
 walk-reminder/
-  app/Info.plist
-  app/Resources/
-  src/walk-reminder.swift
-  homebrew/Casks/walk-reminder.rb.template
+  Sources/WalkReminder/WalkReminder.swift
+  Resources/Info.plist
+  Resources/Icons/
+  Packaging/Homebrew/Casks/walk-reminder.rb.template
   scripts/build.sh
   scripts/install.sh
   scripts/package.sh

@@ -8,11 +8,12 @@ This project can be shared three ways:
 
 ## Put The Code On GitHub
 
-Create a local git repo:
+Extract the source archive and create a local Git repository. Set your preferred public commit identity before committing.
 
 ```sh
 cd walk-reminder
 git init
+git config user.email "YOUR_PUBLIC_OR_NOREPLY_EMAIL"
 git add .
 git commit -m "Initial Walk Reminder app"
 ```
@@ -100,7 +101,7 @@ mkdir -p Casks
 2. Copy the template:
 
 ```sh
-cp ../walk-reminder/homebrew/Casks/walk-reminder.rb.template Casks/walk-reminder.rb
+cp ../walk-reminder/Packaging/Homebrew/Casks/walk-reminder.rb.template Casks/walk-reminder.rb
 ```
 
 3. Replace:
@@ -141,7 +142,7 @@ That command creates the LaunchAgent pointing to the installed app path.
 ## Updating A Release
 
 1. Change code.
-2. Bump the version in `app/Info.plist`.
+2. Bump the version in `Resources/Info.plist`.
 3. Run `./scripts/package.sh NEW_VERSION`.
 4. Create a GitHub Release tag `vNEW_VERSION`.
 5. Update the Homebrew cask `version` and `sha256`.

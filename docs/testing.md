@@ -40,10 +40,11 @@ Expected result when running: `state = running`.
 ./scripts/self-test.sh
 ```
 
-Expected result: two overlay reminders:
+Expected result: one overlay reminder and one logged cooldown skip:
 
 - one paused periodic reminder after simulated screen sharing stops
-- one call-ended reminder
+- one call-ended reminder skipped because it happens before the configured
+  frequency has elapsed
 
 This test does not use Webex. If this works but live meetings do not, the issue
 is Webex detection.
@@ -61,6 +62,10 @@ Expected result:
 ```text
 active=true
 ```
+
+For Webex Desk or paired-device calls, check `activeLogCallCount=`. When one
+Desk call ends while another is active, the background log should contain a
+`call ended count=` line while detection remains active for the newer call.
 
 The app also tails Webex desktop logs as a fallback. Background detector events
 are written here:
@@ -102,7 +107,9 @@ System Settings -> Privacy & Security -> Screen Recording
 9. If **Allow periodic banner while sharing screen** is off, confirm the banner
    waits until sharing stops.
 10. Stop sharing and confirm the paused banner appears.
-11. End the meeting and confirm the end banner appears if that trigger is on.
+11. End the meeting. If another banner appeared less than the configured
+    frequency ago, confirm the end banner is skipped. Otherwise, confirm the end
+    banner appears if that trigger is on.
 
 After testing, set the frequency back to your normal value, usually `30`.
 

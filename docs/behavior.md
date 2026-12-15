@@ -25,16 +25,20 @@ is loaded from the normal user, local, and system sound folders:
 
 1. When a call or meeting starts, the periodic timer starts if periodic
    reminders are enabled.
-2. When the configured frequency elapses, the app checks whether a banner may be
-   shown.
+2. The configured frequency is a global minimum gap between walk banners. Join,
+   periodic, deferred, and end banners all respect this gap.
 3. If screen sharing is active and screen-sharing banners are disabled, the due
    reminder pauses.
 4. When screen sharing stops, the paused reminder appears immediately if the call
-   is still active.
+   is still active and the configured frequency has elapsed since the previous
+   banner.
 5. After a periodic reminder is shown, the next timer starts from that reminder
    time.
-6. When the call or meeting ends, the end trigger is evaluated independently of
-   the periodic timer.
+6. When the call or meeting ends, the end trigger is evaluated, but it is skipped
+   if another walk banner was shown less than the configured frequency ago.
+
+This means if a 30-minute stretch reminder appears during a call and the call
+ends 5 minutes later, the end banner is skipped.
 
 ## Detection
 
@@ -46,6 +50,19 @@ uses two local signals:
 
 The log fallback detects active-call, call-ended, and screen-sharing markers.
 Window detection may require macOS Screen Recording permission.
+
+For Webex Desk and other paired-device calls, the detector tracks Webex log
+`callId` values independently. A Desk call is considered active when the logs
+show call activity with paired-device evidence such as `CLOUDBERRY`,
+`Cloudberry Meeting Bridge Call`, `Personal Mode Zero Touch Meeting`,
+`isPairedCall: 1`, or `startCallTimer`. A Desk call is considered ended when the
+same `callId` changes to `active :0 canJoin: 0`, `CallDisconnected`, or
+`CallTerminated`.
+
+Because calls are tracked by `callId`, an end banner can appear for one Desk
+call even if another Webex call was joined a few seconds earlier and remains
+active. The global banner frequency still applies, so this end banner is skipped
+if a reminder was already shown too recently.
 
 ## Window And Status-Bar Behavior
 

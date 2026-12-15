@@ -14,9 +14,9 @@ APP_RESOURCES_DIR="$APP_CONTENTS_DIR/Resources"
 mkdir -p "$APP_MACOS_DIR" "$APP_RESOURCES_DIR" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 
 install -m 755 "$PROJECT_DIR/build/walk-reminder" "$APP_MACOS_DIR/walk-reminder"
-install -m 644 "$PROJECT_DIR/app/Info.plist" "$APP_CONTENTS_DIR/Info.plist"
-if [[ -d "$PROJECT_DIR/app/Resources" ]]; then
-  /usr/bin/ditto "$PROJECT_DIR/app/Resources" "$APP_RESOURCES_DIR"
+install -m 644 "$PROJECT_DIR/Resources/Info.plist" "$APP_CONTENTS_DIR/Info.plist"
+if [[ -d "$PROJECT_DIR/Resources/Icons" ]]; then
+  /usr/bin/ditto --norsrc --noextattr --noacl "$PROJECT_DIR/Resources/Icons" "$APP_RESOURCES_DIR"
 fi
 
 /usr/bin/codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true

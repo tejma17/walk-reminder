@@ -126,6 +126,8 @@ struct Snapshot {
     let activeWindows: [WebexWindow]
     let sharingWindows: [WebexWindow]
     let logReason: String?
+    let activeLogCallIds: [String]
+    let endedLogCallIds: [String]
 
     var isCallActive: Bool {
         !activeWindows.isEmpty
@@ -145,8 +147,11 @@ struct RunningAppInfo {
 final class ReminderState {
     var inCall = false
     var lastActiveSeenAt: Date?
+    var lastBannerShownAt: Date?
     var stretchAnchorAt: Date?
     var stretchReminderPausedForSharing = false
+    var pendingEndReminderAfterSharing = false
+    var activeCallIds: Set<String> = []
 }
 
 final class WebexLogMonitor {
@@ -157,15 +162,30 @@ final class WebexLogMonitor {
     ]
 
     private var offsets: [String: UInt64] = [:]
-    private(set) var isActive = false
+    private var genericActive = false
+    private var genericActiveExpiresAt: Date?
+    private(set) var activeCallIds: Set<String> = []
+    private var activeCallLastSeenAt: [String: Date] = [:]
+    private var recentlyEndedCallIds: [String: Date] = [:]
+    private var pendingEndedCallIds: Set<String> = []
     private(set) var isSharing = false
+    private var sharingExpiresAt: Date?
     private(set) var lastReason: String?
     private var lastSignalAt: Date?
+    private let activeCallTTL: TimeInterval = 5 * 60
+    private let genericActiveTTL: TimeInterval = 90
+    private let endedCallSuppressionTTL: TimeInterval = 30 * 60
+    private let sharingHeartbeatTTL: TimeInterval = 2 * 60
+    private let sharingAfterCallEndGrace: TimeInterval = 45
     private let lineDateFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
+
+    var isActive: Bool {
+        !activeCallIds.isEmpty
+    }
 
     init() {
         for path in paths {
@@ -173,10 +193,11 @@ final class WebexLogMonitor {
             let replayBytes: UInt64 = 2_000_000
             let start = size > replayBytes ? size - replayBytes : 0
             if let text = read(path: path, from: start) {
-                process(text: text, source: path)
+                process(text: text, source: path, emitEvents: false)
             }
             offsets[path] = size
         }
+        pruneStaleSignals(now: Date())
     }
 
     func poll() {
@@ -186,11 +207,18 @@ final class WebexLogMonitor {
             let start = size < currentOffset ? 0 : currentOffset
 
             if start < size, let text = read(path: path, from: start) {
-                process(text: text, source: path)
+                process(text: text, source: path, emitEvents: true)
             }
 
             offsets[path] = size
         }
+        pruneStaleSignals(now: Date())
+    }
+
+    func drainEndedCallIds() -> [String] {
+        let callIds = pendingEndedCallIds.sorted()
+        pendingEndedCallIds.removeAll()
+        return callIds
     }
 
     private func fileSize(_ path: String) -> UInt64 {
@@ -222,23 +250,47 @@ final class WebexLogMonitor {
         }
     }
 
-    private func process(text: String, source: String) {
+    private func process(text: String, source: String, emitEvents: Bool) {
         for line in text.components(separatedBy: .newlines) where !line.isEmpty {
-            process(line: line, source: source)
+            process(line: line, source: source, emitEvents: emitEvents)
         }
     }
 
-    private func process(line: String, source: String) {
+    private func process(line: String, source: String, emitEvents: Bool) {
         let signalDate = date(from: line)
+        let callId = extractCallId(from: line)
+
+        if let callId, isCallSpecificEndLine(line) {
+            guard shouldApplySignal(at: signalDate) else {
+                return
+            }
+            markCallEnded(callId, source: source, signalDate: signalDate, emitEvent: emitEvents)
+            return
+        }
+
+        if let callId, isCallSpecificActiveLine(line) {
+            guard shouldApplySignal(at: signalDate) else {
+                return
+            }
+            markCallActive(callId, source: source, signalDate: signalDate)
+        }
 
         if isMeetingEndLine(line) {
             guard shouldApplySignal(at: signalDate) else {
                 return
             }
-            isActive = false
-            isSharing = false
+            let endedAt = signalDate ?? Date()
+            if emitEvents {
+                pendingEndedCallIds.formUnion(activeCallIds)
+            }
+            markKnownCallsEnded(at: endedAt)
+            genericActive = false
+            genericActiveExpiresAt = nil
+            activeCallIds.removeAll()
+            activeCallLastSeenAt.removeAll()
+            preserveSharingAfterCallEnd(at: endedAt)
             lastReason = "log:end:\(shortSource(source))"
-            lastSignalAt = signalDate ?? Date()
+            lastSignalAt = endedAt
             return
         }
 
@@ -246,7 +298,8 @@ final class WebexLogMonitor {
             guard shouldApplySignal(at: signalDate) else {
                 return
             }
-            isActive = true
+            genericActive = true
+            genericActiveExpiresAt = (signalDate ?? Date()).addingTimeInterval(genericActiveTTL)
             lastReason = "log:active:\(shortSource(source))"
             lastSignalAt = signalDate ?? Date()
         }
@@ -256,6 +309,7 @@ final class WebexLogMonitor {
                 return
             }
             isSharing = true
+            sharingExpiresAt = nil
             lastReason = "log:sharing-start:\(shortSource(source))"
             lastSignalAt = signalDate ?? Date()
         } else if isSharingStopLine(line) {
@@ -263,7 +317,16 @@ final class WebexLogMonitor {
                 return
             }
             isSharing = false
+            sharingExpiresAt = nil
             lastReason = "log:sharing-stop:\(shortSource(source))"
+            lastSignalAt = signalDate ?? Date()
+        } else if isSharingHeartbeatLine(line) {
+            guard shouldApplySignal(at: signalDate) else {
+                return
+            }
+            isSharing = true
+            sharingExpiresAt = (signalDate ?? Date()).addingTimeInterval(sharingHeartbeatTTL)
+            lastReason = "log:sharing-active:\(shortSource(source))"
             lastSignalAt = signalDate ?? Date()
         }
     }
@@ -282,13 +345,157 @@ final class WebexLogMonitor {
         return date >= lastSignalAt
     }
 
+    private func markCallActive(_ callId: String, source: String, signalDate: Date?) {
+        let seenAt = signalDate ?? Date()
+        pruneRecentlyEnded(now: seenAt)
+        if let endedAt = recentlyEndedCallIds[callId],
+           seenAt <= endedAt.addingTimeInterval(endedCallSuppressionTTL) {
+            return
+        }
+
+        activeCallIds.insert(callId)
+        activeCallLastSeenAt[callId] = seenAt
+        lastReason = "log:active:\(shortSource(source))"
+        lastSignalAt = seenAt
+    }
+
+    private func markCallEnded(_ callId: String, source: String, signalDate: Date?, emitEvent: Bool) {
+        let seenAt = signalDate ?? Date()
+        let wasActive = activeCallIds.remove(callId) != nil
+        activeCallLastSeenAt.removeValue(forKey: callId)
+        let shouldEmitEnd = wasActive
+        if shouldEmitEnd {
+            if emitEvent {
+                pendingEndedCallIds.insert(callId)
+            }
+            recentlyEndedCallIds[callId] = seenAt
+            genericActive = false
+            genericActiveExpiresAt = nil
+        }
+
+        if activeCallIds.isEmpty {
+            preserveSharingAfterCallEnd(at: seenAt)
+        }
+
+        lastReason = "log:end:\(shortSource(source))"
+        lastSignalAt = seenAt
+    }
+
+    private func preserveSharingAfterCallEnd(at date: Date) {
+        if isSharing {
+            sharingExpiresAt = date.addingTimeInterval(sharingAfterCallEndGrace)
+        } else {
+            sharingExpiresAt = nil
+        }
+    }
+
+    private func markKnownCallsEnded(at date: Date) {
+        for callId in activeCallIds {
+            recentlyEndedCallIds[callId] = date
+        }
+    }
+
+    private func pruneStaleSignals(now: Date) {
+        pruneRecentlyEnded(now: now)
+
+        if let expiresAt = genericActiveExpiresAt, expiresAt <= now {
+            genericActive = false
+            genericActiveExpiresAt = nil
+        }
+
+        if let expiresAt = sharingExpiresAt, expiresAt <= now {
+            isSharing = false
+            sharingExpiresAt = nil
+        }
+
+        let staleCallIds = activeCallLastSeenAt.compactMap { callId, seenAt in
+            now.timeIntervalSince(seenAt) > activeCallTTL ? callId : nil
+        }
+
+        for callId in staleCallIds {
+            activeCallIds.remove(callId)
+            activeCallLastSeenAt.removeValue(forKey: callId)
+        }
+
+        if activeCallIds.isEmpty && !genericActive && sharingExpiresAt == nil {
+            isSharing = false
+        }
+    }
+
+    private func pruneRecentlyEnded(now: Date) {
+        recentlyEndedCallIds = recentlyEndedCallIds.filter { _, endedAt in
+            now.timeIntervalSince(endedAt) <= endedCallSuppressionTTL
+        }
+    }
+
+    private func extractCallId(from line: String) -> String? {
+        let keywordRanges = ["callId", "call id", "callid", "call:"].compactMap {
+            line.range(of: $0, options: .caseInsensitive)
+        }
+        guard let keywordRange = keywordRanges.sorted(by: { $0.lowerBound < $1.lowerBound }).first else {
+            return nil
+        }
+
+        let suffix = String(line[keywordRange.lowerBound...])
+        guard let idRange = suffix.range(
+            of: #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#,
+            options: .regularExpression
+        ) else {
+            return nil
+        }
+
+        let callId = String(suffix[idRange]).lowercased()
+        if callId == "00000000-0000-0000-0000-000000000000" {
+            return nil
+        }
+        return callId
+    }
+
+    private func isCallSpecificActiveLine(_ line: String) -> Bool {
+        // A paired Desk meeting becomes joinable before the user joins it. Webex
+        // also starts a display timer at that point, so availability is not proof
+        // that the user is actually in the call.
+        if isJoinAvailabilityLine(line) {
+            return false
+        }
+
+        return isConnectedMediaCallLine(line)
+            || isJoinedPairedDeviceCallLine(line)
+            || line.contains("processCallConnectedEvent::CallConnected")
+    }
+
+    private func isJoinAvailabilityLine(_ line: String) -> Bool {
+        line.localizedCaseInsensitiveContains("Invite Call")
+            || line.contains("CloudberryInvite")
+            || line.contains("SparkInvite")
+            || ((line.contains("canJoin: 1") || line.contains("canJoin :1"))
+                && (line.contains("isScheduledMeeting: 1") || line.contains("isScheduledMeeting :1")))
+    }
+
+    private func isConnectedMediaCallLine(_ line: String) -> Bool {
+        (line.contains("connected: 1") || line.contains("connected :1") || line.contains("connected = 1"))
+            && !line.contains("connected: 0")
+            && !line.contains("connected :0")
+            && !line.contains("connected = 0")
+    }
+
+    private func isJoinedPairedDeviceCallLine(_ line: String) -> Bool {
+        line.contains("isPairedCall: 1")
+            && (line.contains("joinedOnThisDevice: 1") || line.contains("locusJoined: 1"))
+    }
+
+    private func isCallSpecificEndLine(_ line: String) -> Bool {
+        line.contains("active :0 canJoin: 0")
+            || line.contains("active: 0 canJoin: 0")
+            || line.localizedCaseInsensitiveContains("CallDisconnected")
+            || line.localizedCaseInsensitiveContains("CallTerminated")
+    }
+
     private func isMeetingActiveLine(_ line: String) -> Bool {
         line.contains("isCallJoined::joining 0 joined 1")
             || line.contains("couldShowMultitask::isActiveCall: 1")
             || line.contains("processCallConnectedEvent::CallConnected")
-            || line.contains("ConnectionState::Connected for connectionId")
-            || line.contains("client.media.ready")
-            || line.contains("MediaReady")
+            || line.contains("New status: ongoingCall")
     }
 
     private func isMeetingEndLine(_ line: String) -> Bool {
@@ -300,21 +507,62 @@ final class WebexLogMonitor {
 
     private func isSharingStartLine(_ line: String) -> Bool {
         line.contains("isSharing = 1")
+            || line.contains("isSharing: 1")
+            || line.localizedCaseInsensitiveContains("isSharing: true")
+            || line.localizedCaseInsensitiveContains("isSharing = true")
             || line.contains("showLocalSharingInMeeting = 1")
+            || line.localizedCaseInsensitiveContains("local sharing started")
+            || line.localizedCaseInsensitiveContains("share started")
             || line.localizedCaseInsensitiveContains("start screen share")
             || line.localizedCaseInsensitiveContains("sharing screen")
+            || isDeskContentShareStartLine(line)
+    }
+
+    private func isSharingHeartbeatLine(_ line: String) -> Bool {
+        line.contains("vdiSwitchShare: 1")
+            || line.contains(#""presenter":true"#)
+            || line.contains(#""type":"PRESENTER""#)
+            || isDeskContentShareHeartbeatLine(line)
     }
 
     private func isSharingStopLine(_ line: String) -> Bool {
         line.contains("isSharing = 0")
+            || line.contains("isSharing: 0")
+            || line.localizedCaseInsensitiveContains("isSharing: false")
+            || line.localizedCaseInsensitiveContains("isSharing = false")
             || line.contains("showLocalSharingInMeeting = 0")
+            || line.localizedCaseInsensitiveContains("local sharing stopped")
             || line.localizedCaseInsensitiveContains("stop screen share")
             || line.localizedCaseInsensitiveContains("sharing stopped")
+            || isDeskContentShareStopLine(line)
+    }
+
+    private func isDeskContentShareStartLine(_ line: String) -> Bool {
+        let hasShareInstance = line.contains(#""shareInstanceId""#)
+        let hasGrantedFloor = line.contains(#""disposition":"GRANTED""#)
+        let hasReleasedFloor = line.contains(#""disposition":"RELEASED""#)
+        let hasContentResource = line.contains(#""resourceType":"APPLICATION_OR_WINDOW""#)
+            || line.contains(#""resourceType":"DESKTOP""#)
+            || line.contains(#""resourceType":"APPLICATION""#)
+
+        return hasShareInstance && !hasReleasedFloor && (hasGrantedFloor || hasContentResource)
+    }
+
+    private func isDeskContentShareHeartbeatLine(_ line: String) -> Bool {
+        line.contains(#""shareInstanceId""#)
+            && line.contains(#""floor":{"#)
+            && !line.contains(#""disposition":"RELEASED""#)
+    }
+
+    private func isDeskContentShareStopLine(_ line: String) -> Bool {
+        line.contains(#""shareInstanceId""#)
+            && line.contains(#""disposition":"RELEASED""#)
     }
 
     private func shortSource(_ source: String) -> String {
         URL(fileURLWithPath: source).lastPathComponent
     }
+
 }
 
 let activeTitleFragments = [
@@ -526,6 +774,8 @@ func takeSnapshot(logMonitor: WebexLogMonitor?) -> Snapshot {
     var activeWindows = windows.filter(looksLikeActiveCallOrMeeting)
     var sharingWindows = windows.filter(looksLikeScreenSharing)
     var logReason: String?
+    var activeLogCallIds: [String] = []
+    var endedLogCallIds: [String] = []
 
     if let logMonitor {
         if logMonitor.isActive {
@@ -535,13 +785,17 @@ func takeSnapshot(logMonitor: WebexLogMonitor?) -> Snapshot {
             sharingWindows.append(syntheticWindow(owner: "WebexLog", title: logMonitor.lastReason ?? "Webex log screen sharing"))
         }
         logReason = logMonitor.lastReason
+        activeLogCallIds = logMonitor.activeCallIds.sorted()
+        endedLogCallIds = logMonitor.drainEndedCallIds()
     }
 
     return Snapshot(
         allWebexWindows: windows,
         activeWindows: activeWindows,
         sharingWindows: sharingWindows,
-        logReason: logReason
+        logReason: logReason,
+        activeLogCallIds: activeLogCallIds,
+        endedLogCallIds: endedLogCallIds
     )
 }
 
@@ -553,7 +807,9 @@ func simulatedSnapshot(active: Bool, sharing: Bool) -> Snapshot {
         allWebexWindows: activeWindows + sharingWindows,
         activeWindows: activeWindows,
         sharingWindows: sharingWindows,
-        logReason: nil
+        logReason: nil,
+        activeLogCallIds: active ? ["self-test-call"] : [],
+        endedLogCallIds: []
     )
 }
 
@@ -887,9 +1143,15 @@ func formatDuration(_ seconds: TimeInterval) -> String {
 
 func printSnapshot(_ snapshot: Snapshot, state: ReminderState, now: Date, options: Options) {
     let timestamp = ISO8601DateFormatter().string(from: now)
-    print("[\(timestamp)] active=\(snapshot.isCallActive) sharing=\(snapshot.isSharingScreen) inCall=\(state.inCall) paused=\(state.stretchReminderPausedForSharing)")
+    print("[\(timestamp)] active=\(snapshot.isCallActive) sharing=\(snapshot.isSharingScreen) inCall=\(state.inCall) paused=\(state.stretchReminderPausedForSharing) pendingEnd=\(state.pendingEndReminderAfterSharing)")
     print("  screenRecordingAccess=\(CGPreflightScreenCaptureAccess())")
     print("  logReason=\(snapshot.logReason ?? "none")")
+    if !snapshot.activeLogCallIds.isEmpty {
+        print("  activeLogCallCount=\(snapshot.activeLogCallIds.count)")
+    }
+    if !snapshot.endedLogCallIds.isEmpty {
+        print("  endedLogCallCount=\(snapshot.endedLogCallIds.count)")
+    }
 
     let apps = runningWebexApps()
     if apps.isEmpty {
@@ -902,8 +1164,15 @@ func printSnapshot(_ snapshot: Snapshot, state: ReminderState, now: Date, option
 
     if let anchor = state.stretchAnchorAt {
         let elapsed = now.timeIntervalSince(anchor)
-        let untilNext = TimeInterval(ConfigStore.load().frequencyMinutes * 60) - elapsed
+        let config = ConfigStore.load()
+        let anchorDueAt = anchor.addingTimeInterval(bannerInterval(config: config))
+        let cooldownDueAt = nextBannerAllowedAt(state: state, config: config) ?? Date.distantPast
+        let nextDueAt = max(anchorDueAt, cooldownDueAt)
+        let untilNext = nextDueAt.timeIntervalSince(now)
         print("  stretch elapsed=\(formatDuration(elapsed)) nextDueIn=\(formatDuration(untilNext))")
+    }
+    if let lastBannerShownAt = state.lastBannerShownAt {
+        print("  lastBannerShownAt=\(ISO8601DateFormatter().string(from: lastBannerShownAt))")
     }
 
     if snapshot.allWebexWindows.isEmpty {
@@ -913,17 +1182,9 @@ func printSnapshot(_ snapshot: Snapshot, state: ReminderState, now: Date, option
     for window in snapshot.allWebexWindows {
         let activeMark = snapshot.activeWindows.contains(window) ? "active" : "-"
         let sharingMark = snapshot.sharingWindows.contains(window) ? "sharing" : "-"
-        let title = window.hasTitle ? window.title : "<untitled>"
-        print("  \(activeMark),\(sharingMark) owner=\(window.owner) pid=\(window.pid) title=\"\(title)\" bounds=\(window.x),\(window.y) \(window.width)x\(window.height) area=\(window.area)")
+        print("  \(activeMark),\(sharingMark) owner=\(window.owner) pid=\(window.pid) hasTitle=\(window.hasTitle) bounds=\(window.x),\(window.y) \(window.width)x\(window.height) area=\(window.area)")
     }
 
-    for window in snapshot.activeWindows where window.owner == "WebexLog" {
-        print("  active,log owner=\(window.owner) title=\"\(window.title)\"")
-    }
-
-    for window in snapshot.sharingWindows where window.owner == "WebexLog" {
-        print("  sharing,log owner=\(window.owner) title=\"\(window.title)\"")
-    }
 
     fflush(stdout)
 }
@@ -939,20 +1200,135 @@ func shouldPausePeriodicReminder(snapshot: Snapshot, config: ReminderConfig) -> 
     snapshot.isSharingScreen && config.showDuringCall && !config.showDuringScreenSharing
 }
 
+func bannerInterval(config: ReminderConfig) -> TimeInterval {
+    TimeInterval(max(1, config.frequencyMinutes) * 60)
+}
+
+func nextBannerAllowedAt(state: ReminderState, config: ReminderConfig) -> Date? {
+    state.lastBannerShownAt?.addingTimeInterval(bannerInterval(config: config))
+}
+
+func canShowTimedBanner(state: ReminderState, now: Date, config: ReminderConfig) -> Bool {
+    guard let allowedAt = nextBannerAllowedAt(state: state, config: config) else {
+        return true
+    }
+    return now >= allowedAt
+}
+
+func canShowBannerNow(snapshot: Snapshot, config: ReminderConfig) -> Bool {
+    !snapshot.isSharingScreen || config.showDuringScreenSharing
+}
+
+@discardableResult
+func showTimedBanner(kind: String, snapshot: Snapshot, state: ReminderState, now: Date, config: ReminderConfig) -> Bool {
+    guard canShowTimedBanner(state: state, now: now, config: config) else {
+        let allowedAt = nextBannerAllowedAt(state: state, config: config) ?? now
+        logEvent("\(kind) skipped because cooldown is active nextAllowedAt=\(ISO8601DateFormatter().string(from: allowedAt)) source=\(currentSource(snapshot))")
+        return false
+    }
+
+    guard canShowBannerNow(snapshot: snapshot, config: config) else {
+        logEvent("\(kind) skipped because screen sharing is active source=\(currentSource(snapshot))")
+        return false
+    }
+
+    logEvent("showing \(kind) source=\(currentSource(snapshot))")
+    showBanner(config: config)
+    state.lastBannerShownAt = now
+    return true
+}
+
+func showJoinReminderIfAllowed(snapshot: Snapshot, state: ReminderState, now: Date, config: ReminderConfig) {
+    guard config.showOnJoin else {
+        return
+    }
+    _ = showTimedBanner(kind: "join reminder", snapshot: snapshot, state: state, now: now, config: config)
+}
+
+func showEndReminderOrDefer(snapshot: Snapshot, state: ReminderState, now: Date, config: ReminderConfig) {
+    guard config.showOnEnd else {
+        state.pendingEndReminderAfterSharing = false
+        return
+    }
+
+    guard !snapshot.isCallActive else {
+        logEvent("end reminder skipped because call is still active source=\(currentSource(snapshot))")
+        state.pendingEndReminderAfterSharing = false
+        return
+    }
+
+    guard canShowTimedBanner(state: state, now: now, config: config) else {
+        let allowedAt = nextBannerAllowedAt(state: state, config: config) ?? now
+        logEvent("end reminder skipped because cooldown is active nextAllowedAt=\(ISO8601DateFormatter().string(from: allowedAt)) source=\(currentSource(snapshot))")
+        state.pendingEndReminderAfterSharing = false
+        return
+    }
+
+    if canShowBannerNow(snapshot: snapshot, config: config) {
+        _ = showTimedBanner(kind: "end reminder", snapshot: snapshot, state: state, now: now, config: config)
+    } else {
+        state.pendingEndReminderAfterSharing = true
+        logEvent("end reminder deferred because screen sharing is active source=\(currentSource(snapshot))")
+    }
+}
+
+func clearActiveCallState(_ state: ReminderState) {
+    state.inCall = false
+    state.lastActiveSeenAt = nil
+    state.stretchAnchorAt = nil
+    state.stretchReminderPausedForSharing = false
+    state.activeCallIds.removeAll()
+}
+
 func updateState(snapshot: Snapshot, state: ReminderState, now: Date, config: ReminderConfig, options: Options) {
+    if !config.showOnEnd {
+        state.pendingEndReminderAfterSharing = false
+    } else if state.pendingEndReminderAfterSharing && canShowBannerNow(snapshot: snapshot, config: config) {
+        let shown = showTimedBanner(kind: "deferred end reminder", snapshot: snapshot, state: state, now: now, config: config)
+        if shown || !canShowTimedBanner(state: state, now: now, config: config) {
+            state.pendingEndReminderAfterSharing = false
+        }
+    }
+
+    if !snapshot.endedLogCallIds.isEmpty {
+        logEvent("call ended count=\(snapshot.endedLogCallIds.count) source=\(currentSource(snapshot))")
+        showEndReminderOrDefer(snapshot: snapshot, state: state, now: now, config: config)
+
+        if !snapshot.isCallActive {
+            clearActiveCallState(state)
+            return
+        }
+    }
+
     if snapshot.isCallActive {
+        let currentLogCallIds = Set(snapshot.activeLogCallIds)
+        let newlyActiveLogCallIds = currentLogCallIds.subtracting(state.activeCallIds)
+
         state.lastActiveSeenAt = now
 
         if !state.inCall {
             state.inCall = true
             state.stretchAnchorAt = now
             state.stretchReminderPausedForSharing = false
+            state.activeCallIds = currentLogCallIds
             logEvent("call detected active=true sharing=\(snapshot.isSharingScreen) source=\(activeSource(snapshot))")
 
-            if config.showOnJoin {
-                showBanner(config: config)
-            }
+            showJoinReminderIfAllowed(snapshot: snapshot, state: state, now: now, config: config)
             return
+        }
+
+        if !newlyActiveLogCallIds.isEmpty {
+            state.activeCallIds.formUnion(newlyActiveLogCallIds)
+            state.stretchAnchorAt = now
+            state.stretchReminderPausedForSharing = false
+            logEvent("new call detected count=\(newlyActiveLogCallIds.count) source=\(activeSource(snapshot))")
+
+            showJoinReminderIfAllowed(snapshot: snapshot, state: state, now: now, config: config)
+            return
+        }
+
+        if !currentLogCallIds.isEmpty {
+            state.activeCallIds = currentLogCallIds
         }
 
         guard let anchor = state.stretchAnchorAt else {
@@ -962,14 +1338,18 @@ func updateState(snapshot: Snapshot, state: ReminderState, now: Date, config: Re
         }
 
         let stretchInterval = TimeInterval(max(1, config.frequencyMinutes) * 60)
-        let reminderDue = now.timeIntervalSince(anchor) >= stretchInterval
+        let anchorDueAt = anchor.addingTimeInterval(stretchInterval)
+        let cooldownDueAt = nextBannerAllowedAt(state: state, config: config) ?? Date.distantPast
+        let reminderDue = now >= max(anchorDueAt, cooldownDueAt)
 
         if state.stretchReminderPausedForSharing {
-            if shouldShowPeriodicReminder(snapshot: snapshot, config: config) {
+            if shouldShowPeriodicReminder(snapshot: snapshot, config: config),
+               canShowTimedBanner(state: state, now: now, config: config) {
                 logEvent("paused stretch reminder released source=\(currentSource(snapshot))")
-                showBanner(config: config)
-                state.stretchAnchorAt = now
-                state.stretchReminderPausedForSharing = false
+                if showTimedBanner(kind: "stretch reminder", snapshot: snapshot, state: state, now: now, config: config) {
+                    state.stretchAnchorAt = now
+                    state.stretchReminderPausedForSharing = false
+                }
             }
             return
         }
@@ -979,9 +1359,9 @@ func updateState(snapshot: Snapshot, state: ReminderState, now: Date, config: Re
                 state.stretchReminderPausedForSharing = true
                 logEvent("stretch reminder paused because screen sharing is active source=\(currentSource(snapshot))")
             } else if shouldShowPeriodicReminder(snapshot: snapshot, config: config) {
-                logEvent("showing stretch reminder source=\(currentSource(snapshot))")
-                showBanner(config: config)
-                state.stretchAnchorAt = now
+                if showTimedBanner(kind: "stretch reminder", snapshot: snapshot, state: state, now: now, config: config) {
+                    state.stretchAnchorAt = now
+                }
             }
         }
 
@@ -995,14 +1375,8 @@ func updateState(snapshot: Snapshot, state: ReminderState, now: Date, config: Re
     let lastActive = state.lastActiveSeenAt ?? now
     if now.timeIntervalSince(lastActive) >= options.endGrace {
         logEvent("call ended source=\(currentSource(snapshot))")
-        if config.showOnEnd {
-            logEvent("showing end reminder source=\(currentSource(snapshot))")
-            showBanner(config: config)
-        }
-        state.inCall = false
-        state.lastActiveSeenAt = nil
-        state.stretchAnchorAt = nil
-        state.stretchReminderPausedForSharing = false
+        showEndReminderOrDefer(snapshot: snapshot, state: state, now: now, config: config)
+        clearActiveCallState(state)
     }
 }
 
@@ -1052,7 +1426,7 @@ func runSelfTest(options: Options) {
         ("30-minute reminder becomes due while sharing", simulatedSnapshot(active: true, sharing: true), 30 * 60),
         ("Sharing stops, paused reminder should show", simulatedSnapshot(active: true, sharing: false), 30 * 60 + 5),
         ("Call disappears", simulatedSnapshot(active: false, sharing: false), 30 * 60 + 10),
-        ("End grace expires, ended reminder should show", simulatedSnapshot(active: false, sharing: false), 30 * 60 + 10 + options.endGrace)
+        ("End grace expires, ended reminder should be skipped by cooldown", simulatedSnapshot(active: false, sharing: false), 30 * 60 + 10 + options.endGrace)
     ]
 
     for (label, snapshot, offset) in steps {
